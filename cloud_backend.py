@@ -1,4 +1,6 @@
 import os
+import time
+import traceback
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
@@ -19,12 +21,47 @@ if not os.getenv("GEMINI_API_KEY"):
     raise RuntimeError("缺少環境變數 GEMINI_API_KEY")
 
 agent = DualAgentCoreTester(target_lang="繁體中文", latency_threshold=1.5)
-cache: dict[str, str] = {}
+
+# 以 (text, summary_mode) 為 key 的簡單記憶體快取
+cache: dict[tuple[str, bool], str] = {}
+
+MAX_RETRIES = 2
+BASE_BACKOFF_SECONDS = 2.0
 
 
 class TranslateRequest(BaseModel):
     text: str
     summary_mode: bool = False
+
+
+def is_rate_limit_error(err: Exception) -> bool:
+    msg = str(err).upper()
+    return "429" in msg or "RESOURCE_EXHAUSTED" in msg or "QUOTA" in msg
+
+
+def run_with_retry(text: str, summary_mode: bool) -> str:
+    last_err: Exception | None = None
+    for attempt in range(MAX_RETRIES + 1):
+        try:
+            res = agent.run_turn(text, summary_mode=summary_mode)
+            return str(res).strip() if res is not None else ""
+        except Exception as e:
+            last_err = e
+            print(
+                f"[Gemini Error] attempt={attempt + 1}/{MAX_RETRIES + 1} "
+                f"text={text!r} summary_mode={summary_mode} err={repr(e)}",
+                flush=True,
+            )
+            if is_rate_limit_error(e) and attempt < MAX_RETRIES:
+                sleep_sec = BASE_BACKOFF_SECONDS * (2 ** attempt)
+                print(f"[Retry Backoff] 遇到 429，等待 {sleep_sec:.1f} 秒後重試...", flush=True)
+                time.sleep(sleep_sec)
+                continue
+            break
+
+    traceback.print_exc()
+    assert last_err is not None
+    raise last_err
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -84,15 +121,36 @@ def translate(req: TranslateRequest):
     text = req.text.strip()
     if not text:
         raise HTTPException(status_code=400, detail="text 不可為空")
-    if text in cache:
-        return {"input": text, "output": cache[text], "cached": True}
+
+    cache_key = (text, req.summary_mode)
+    if cache_key in cache:
+        return {
+            "input": text,
+            "output": cache[cache_key],
+            "summary_mode": req.summary_mode,
+            "cached": True,
+        }
+
     try:
-        res = agent.run_turn(text, summary_mode=req.summary_mode)
-        out = str(res) if res is not None else text
-        cache[text] = out
-        return {"input": text, "output": out, "cached": False}
+        out = run_with_retry(text, req.summary_mode)
+        if not out:
+            out = text
+        # 只有成功取得非原文結果時才寫入快取，避免把降級原文快取起來
+        if out != text:
+            cache[cache_key] = out
+        return {
+            "input": text,
+            "output": out,
+            "summary_mode": req.summary_mode,
+            "cached": False,
+        }
     except Exception as e:
-        msg = str(e)
-        if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
-            return {"input": text, "output": text, "cached": False, "warning": "429 配額限制，暫回傳原文"}
-        raise HTTPException(status_code=500, detail=msg)
+        if is_rate_limit_error(e):
+            return {
+                "input": text,
+                "output": text,
+                "summary_mode": req.summary_mode,
+                "cached": False,
+                "warning": "429 配額限制，已重試仍達上限，暫回傳原文",
+            }
+        raise HTTPException(status_code=500, detail=str(e))
