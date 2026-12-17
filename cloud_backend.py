@@ -21,7 +21,7 @@ if not os.getenv("GEMINI_API_KEY"):
     raise RuntimeError("缺少環境變數 GEMINI_API_KEY")
 
 agent = DualAgentCoreTester(target_lang="繁體中文", latency_threshold=1.5)
-cache: dict[tuple[str, bool], str] = {}
+cache: dict[tuple[str, bool], dict] = {}
 
 MAX_RETRIES = 2
 BASE_BACKOFF_SECONDS = 2.0
@@ -37,12 +37,15 @@ def is_rate_limit_error(err: Exception) -> bool:
     return "429" in msg or "RESOURCE_EXHAUSTED" in msg or "QUOTA" in msg
 
 
-def run_with_retry(text: str, summary_mode: bool) -> str:
+def run_with_retry(text: str, summary_mode: bool) -> dict:
     last_err: Exception | None = None
     for attempt in range(MAX_RETRIES + 1):
         try:
-            res = agent.run_turn(text, summary_mode=summary_mode)
-            return str(res).strip() if res is not None else ""
+            return agent.run_turn_with_trace(
+                text,
+                summary_mode=summary_mode,
+                enable_search=False,
+            )
         except Exception as e:
             last_err = e
             print(
@@ -84,6 +87,7 @@ def chinese_ui():
         pre { background: #f3f4f6; padding: 12px; white-space: pre-wrap; border-radius: 6px; font-size: 13px; }
         .prompt-banner { border: 1px solid #f59e0b; background: #fffbeb; padding: 12px 14px; border-radius: 8px; margin-bottom: 16px; display: none; }
         .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; background: #e5e7eb; margin-right: 6px; }
+        .trace-list { margin: 8px 0 0 0; padding-left: 18px; color: #1f2937; font-size: 13px; line-height: 1.6; }
         #floatingSubtitle {
           position: fixed;
           right: 24px;
@@ -170,17 +174,20 @@ def chinese_ui():
 
       <div class="panel">
         <h3>步驟三：輸入片段與雙代理協作流程（Translator → Supervisor → 懸浮字幕）</h3>
-        <textarea id="inputText" placeholder="輸入語音辨識片段或測試文字（例如：이터널 리턴）..."></textarea>
+        <textarea id="inputText" placeholder="輸入語音辨識片段或測試文字（例如：[音樂] 或 이터널 리턴）..."></textarea>
         <div class="row" style="margin-top: 10px;">
           <button class="primary" onclick="sendTranslate()">送出翻譯並走雙代理審核</button>
           <button onclick="toggleFloating()">顯示／隱藏懸浮字幕框</button>
         </div>
 
         <div id="agentTraceBox" style="margin-top: 12px; font-size: 13px;">
-          <span class="badge">1. Translator 初稿</span>
-          <span class="badge">2. Supervisor 審核</span>
-          <span class="badge">3. 懸浮字幕渲染</span>
-          <div id="agentTraceDetail" style="margin-top: 6px; color: #374151;">尚未執行雙代理流程。</div>
+          <span class="badge">1. 環境感知</span>
+          <span class="badge">2. Translator 初稿</span>
+          <span class="badge">3. Supervisor 審核</span>
+          <span class="badge">4. 懸浮字幕渲染</span>
+          <ul id="agentTraceList" class="trace-list">
+            <li>尚未執行雙代理流程。</li>
+          </ul>
         </div>
 
         <h4 style="margin: 12px 0 6px 0;">後端原始 JSON 回應</h4>
@@ -310,6 +317,22 @@ def chinese_ui():
           subtitleEnabled = isHidden;
         }
 
+        function renderTrace(items) {
+          const list = document.getElementById("agentTraceList");
+          list.innerHTML = "";
+          if (!items || !items.length) {
+            const li = document.createElement("li");
+            li.textContent = "（無追蹤紀錄）";
+            list.appendChild(li);
+            return;
+          }
+          items.forEach((step) => {
+            const li = document.createElement("li");
+            li.textContent = step;
+            list.appendChild(li);
+          });
+        }
+
         (function initDrag() {
           const box = document.getElementById("floatingSubtitle");
           const header = document.getElementById("floatingHeader");
@@ -342,13 +365,12 @@ def chinese_ui():
           const summary_mode = document.getElementById("summaryMode").checked;
           const style = document.getElementById("prefStyle").value;
           const box = document.getElementById("resultBox");
-          const trace = document.getElementById("agentTraceDetail");
           const startTime = performance.now();
 
           box.textContent = "處理中，請稍候...";
-          trace.textContent = `Translator 產出初稿中（風格：${style}，摘要模式：${summary_mode ? "開啟" : "關閉"}）...`;
+          renderTrace([`執行中：Translator 產出初稿 → Supervisor 審核（風格：${style}，摘要模式：${summary_mode ? "開啟" : "關閉"}）...`]);
           document.getElementById("subSource").textContent = "原文片段：" + (text || "—");
-          document.getElementById("subStatus").textContent = "狀態：Translator 處理中 → Supervisor 準備審核";
+          document.getElementById("subStatus").textContent = "狀態：雙代理協作處理中...";
 
           try {
             const res = await fetch("/translate", {
@@ -360,22 +382,27 @@ def chinese_ui():
             const elapsedSec = ((performance.now() - startTime) / 1000).toFixed(2);
             box.textContent = JSON.stringify(data, null, 2);
 
-            const outText = data.output ?? data.detail ?? "";
-            const latencyNote = parseFloat(elapsedSec) > 1.5 ? "（延遲 > 1.5s，建議切換摘要模式）" : "（延遲 <= 1.5s）";
-            const criticMsg = data.warning
-              ? `Supervisor 偵測到配額警示（${data.warning}），已安全回傳原文覆寫。`
-              : `Supervisor 審核通過（耗時 ${elapsedSec}s ${latencyNote}），已渲染至懸浮字幕框。`;
+            if (Array.isArray(data.trace)) {
+              renderTrace(data.trace);
+            } else if (data.warning) {
+              renderTrace([`[警示] ${data.warning}`]);
+            }
 
-            trace.textContent = `Translator 初稿完成 → ${criticMsg}`;
             if (subtitleEnabled) {
               document.getElementById("floatingSubtitle").style.display = "block";
-              document.getElementById("subTarget").textContent = outText || "（無輸出）";
-              document.getElementById("subStatus").textContent =
-                `狀態：${data.cached ? "快取命中" : "即時渲染"} | 風格：${style} | ${elapsedSec}s`;
+              if (data.skipped) {
+                document.getElementById("subTarget").textContent = "（純音樂 / 環境音，已休眠略過）";
+                document.getElementById("subStatus").textContent = `狀態：自動休眠 | ${elapsedSec}s`;
+              } else {
+                const outText = data.output ?? data.detail ?? "";
+                document.getElementById("subTarget").textContent = outText || "（無輸出）";
+                document.getElementById("subStatus").textContent =
+                  `狀態：${data.cached ? "快取命中" : "即時渲染"} | 風格：${style} | ${elapsedSec}s`;
+              }
             }
           } catch (err) {
             box.textContent = "發生錯誤：" + err;
-            trace.textContent = "雙代理流程中斷：" + err;
+            renderTrace([`雙代理流程中斷：${err}`]);
             document.getElementById("subStatus").textContent = "狀態：發生錯誤";
           }
         }
@@ -400,32 +427,46 @@ def translate(req: TranslateRequest):
 
     cache_key = (text, req.summary_mode)
     if cache_key in cache:
+        cached_entry = cache[cache_key]
         return {
             "input": text,
-            "output": cache[cache_key],
+            "output": cached_entry["output"],
+            "skipped": cached_entry["skipped"],
             "summary_mode": req.summary_mode,
             "cached": True,
+            "trace": cached_entry["trace"] + ["[Cache] 命中記憶體快取，0 次 API 呼叫。"],
         }
 
     try:
-        out = run_with_retry(text, req.summary_mode)
-        if not out:
-            out = text
-        if out != text:
-            cache[cache_key] = out
+        result = run_with_retry(text, req.summary_mode)
+        out = result["output"]
+        skipped = bool(result["skipped"])
+        trace = result.get("trace", [])
+
+        if skipped or (out and out != text):
+            cache[cache_key] = {
+                "output": out,
+                "skipped": skipped,
+                "trace": trace,
+            }
+
         return {
             "input": text,
-            "output": out,
+            "output": out if not skipped else "",
+            "skipped": skipped,
             "summary_mode": req.summary_mode,
             "cached": False,
+            "trace": trace,
         }
     except Exception as e:
         if is_rate_limit_error(e):
             return {
                 "input": text,
                 "output": text,
+                "skipped": False,
                 "summary_mode": req.summary_mode,
                 "cached": False,
                 "warning": "429 配額限制，已重試仍達上限，暫回傳原文",
+                "trace": ["[Quota Warning] 遇到 429 配額限制，已重試仍達上限，暫回傳原文。"],
             }
         raise HTTPException(status_code=500, detail=str(e))

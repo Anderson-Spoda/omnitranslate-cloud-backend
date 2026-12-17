@@ -55,11 +55,12 @@ class DualAgentCoreTester:
         stt_text: str,
         feedback: str | None = None,
         summary_mode: bool = False,
-        allow_search: bool = True,
+        allow_search: bool = False,
     ) -> dict:
         """
         執行代理人 (Translator Agent):
-        負責上下文理解、動態呼叫 Search Skill，並產出目標語言譯文。
+        負責上下文理解、必要時動態呼叫 Search Skill，並產出目標語言譯文。
+        預設 allow_search=False 以節省免費層級 API 配額。
         """
         context_block = "\n".join(self.short_term_memory[-5:]) if self.short_term_memory else "（無前文）"
         glossary_block = (
@@ -116,7 +117,7 @@ class DualAgentCoreTester:
         )
         result = json.loads(response.text)
 
-        # 動態工具調用 (Dynamic Tool Calling)：若發現未知詞彙且允許查證，先查再翻一次
+        # 動態工具調用：僅在 allow_search=True 時觸發外部搜尋，避免單句消耗過多配額
         unknown_term = result.get("unknown_term")
         if allow_search and unknown_term and unknown_term not in self.glossary_memory:
             meaning = self.skill_web_search(unknown_term)
@@ -124,7 +125,7 @@ class DualAgentCoreTester:
                 stt_text=stt_text,
                 feedback=f"已透過外部搜尋查得「{unknown_term}」的意思：{meaning}。請準確融入譯文中。",
                 summary_mode=summary_mode,
-                allow_search=False,  # 避免同一句無限重複查證
+                allow_search=False,
             )
 
         return result
@@ -175,60 +176,107 @@ class DualAgentCoreTester:
         )
         review = json.loads(response.text)
 
-        # 結合系統實測耗時判斷是否需要切換摘要模式
         if latency_exceeded:
             review["switch_to_summary"] = True
             if review.get("approved"):
-                review["reason"] = f"處理耗時 {elapsed_sec:.2f}s > {self.latency_threshold}s，建議下一句啟用重點摘要模式。"
+                review["reason"] = (
+                    f"處理耗時 {elapsed_sec:.2f}s > {self.latency_threshold}s，建議下一句啟用重點摘要模式。"
+                )
 
         return review
 
-    def run_turn(self, stt_text: str, summary_mode: bool = False) -> str | None:
-        """執行單次雙代理協作循環 (Actor-Critic Loop)"""
+    def run_turn_with_trace(
+        self,
+        stt_text: str,
+        summary_mode: bool = False,
+        enable_search: bool = False,
+    ) -> dict:
+        """
+        執行單次雙代理協作循環並回傳結構化追蹤紀錄（供 cloud_backend.py 與網頁 UI 使用）。
+        預設 enable_search=False，單句一般只需 2 次 Gemini 呼叫（Translator + Supervisor）。
+        """
+        trace: list[str] = []
         print("\n" + "=" * 60)
         print(f"【輸入語音片段】{stt_text}")
 
-        # Task 拆解：先做環境狀態感知
+        # Task 拆解：環境狀態感知
         if self._is_non_speech_or_music(stt_text):
-            print("  [Task 感知決策] 偵測為純音樂/背景音或無效片段 → 自動休眠略過，節省算力。")
-            return None
+            msg = "偵測為純音樂/背景音或無效片段 → 自動休眠略過，節省算力（0 次 API 呼叫）。"
+            print(f"  [Task 感知決策] {msg}")
+            trace.append(f"[環境感知] {msg}")
+            return {
+                "output": "",
+                "skipped": True,
+                "summary_mode": summary_mode,
+                "trace": trace,
+            }
 
         start_t = time.perf_counter()
 
         # 1. Translator 產出初稿
-        draft = self.translator_agent(stt_text=stt_text, summary_mode=summary_mode)
-        print(f"  [Translator 初稿] {draft.get('translation')}  (置信度: {draft.get('confidence')})")
-        print(f"    └─ 推理說明: {draft.get('reasoning')}")
+        draft = self.translator_agent(
+            stt_text=stt_text,
+            summary_mode=summary_mode,
+            allow_search=enable_search,
+        )
+        draft_text = draft.get("translation", "").strip()
+        confidence = draft.get("confidence", 0.0)
+        reasoning = draft.get("reasoning", "")
+        trace.append(
+            f"[Translator 初稿] {draft_text} (置信度: {confidence} | 推理: {reasoning})"
+        )
+        print(f"  [Translator 初稿] {draft_text}  (置信度: {confidence})")
+        print(f"    └─ 推理說明: {reasoning}")
 
         # 2. Supervisor 進行品質與延遲審查
         elapsed = time.perf_counter() - start_t
         review = self.supervisor_agent(stt_text=stt_text, draft=draft, elapsed_sec=elapsed)
-        print(f"  [Supervisor 審查] 耗時 {elapsed:.2f}s | 通過: {review.get('approved')} | 說明: {review.get('reason')}")
+        approved = bool(review.get("approved", True))
+        reason = review.get("reason", "審核通過")
+        trace.append(
+            f"[Supervisor 審查] 耗時 {elapsed:.2f}s | 通過: {approved} | 說明: {reason}"
+        )
+        print(f"  [Supervisor 審查] 耗時 {elapsed:.2f}s | 通過: {approved} | 說明: {reason}")
 
-        final_translation = draft.get("translation", "")
+        final_translation = draft_text
 
-        # 3. 若未通過，觸發退回重譯（Self-Correction Loop）
-        if not review.get("approved", True):
+        # 3. 若未通過，觸發一次退回重譯（Self-Correction Loop）
+        if not approved:
             next_summary = summary_mode or bool(review.get("switch_to_summary", False))
             print("  [雙代理協作] Supervisor 退回重譯 → 觸發 Translator 自我修正...")
             revised = self.translator_agent(
                 stt_text=stt_text,
-                feedback=review.get("reason", "請修正語意與流暢度"),
+                feedback=reason,
                 summary_mode=next_summary,
+                allow_search=False,
             )
-            final_translation = revised.get("translation", final_translation)
+            final_translation = revised.get("translation", final_translation).strip()
+            trace.append(f"[Self-Correction 修正版] {final_translation}")
             print(f"  [Translator 修正版] {final_translation}")
 
         # 4. 更新短期記憶
         self.short_term_memory.append(f"原文: {stt_text} -> 譯文: {final_translation}")
         print(f"  [最終上屏字幕] {final_translation}")
-        return final_translation
+
+        return {
+            "output": final_translation,
+            "skipped": False,
+            "summary_mode": summary_mode,
+            "switch_to_summary": bool(review.get("switch_to_summary", False)),
+            "trace": trace,
+        }
+
+    def run_turn(self, stt_text: str, summary_mode: bool = False) -> str | None:
+        """保留相容原本介面的呼叫方式"""
+        result = self.run_turn_with_trace(stt_text=stt_text, summary_mode=summary_mode)
+        if result["skipped"]:
+            return None
+        return result["output"]
 
 
 if __name__ == "__main__":
     tester = DualAgentCoreTester(target_lang="繁體中文", latency_threshold=1.5)
 
-    # 測試案例組：包含音樂略過、流行語查證、省略主詞上下文連貫
     test_samples = [
         "[音樂]",
         "오늘 리뷰할 제품은 진짜 갓성비 아이템이에요.",
@@ -242,11 +290,3 @@ if __name__ == "__main__":
     print("\n" + "-" * 60)
     print("【已累積專有名詞/流行語記憶庫】")
     print(json.dumps(tester.glossary_memory, ensure_ascii=False, indent=2))
-
-    # 互動測試模式：想自己丟句子測可以直接輸入，按 Enter 結束
-    print("\n想自己測試其他句子嗎？（輸入外語或 [音樂] 測試，直接按 Enter 結束）")
-    while True:
-        user_input = input("> ").strip()
-        if not user_input:
-            break
-        tester.run_turn(user_input)
