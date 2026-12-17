@@ -22,6 +22,8 @@ async function injectSubtitleOverlay(tabId, nativeLang) {
       const existing = document.getElementById("omnit-floating-box");
       if (existing) existing.remove();
 
+      let collapsed = false;
+
       const box = document.createElement("div");
       box.id = "omnit-floating-box";
       box.style.cssText = [
@@ -39,10 +41,18 @@ async function injectSubtitleOverlay(tabId, nativeLang) {
       ].join(";");
 
       const header = document.createElement("div");
-      header.textContent = `OmniTranslate 即時字幕｜母語：${lang}（可拖曳）`;
-      header.style.cssText = "background:rgba(31,41,55,0.96);padding:8px 12px;font-size:12px;cursor:move;user-select:none;";
+      header.style.cssText = "background:rgba(31,41,55,0.96);padding:8px 12px;font-size:12px;cursor:move;user-select:none;display:flex;justify-content:space-between;align-items:center;";
+
+      const titleSpan = document.createElement("span");
+      titleSpan.textContent = `OmniTranslate 即時字幕｜母語：${lang}`;
+
+      const collapseBtn = document.createElement("button");
+      collapseBtn.id = "omnit-collapse-btn";
+      collapseBtn.textContent = "收納";
+      collapseBtn.style.cssText = "font-size:11px;padding:2px 8px;cursor:pointer;border-radius:4px;border:none;background:#374151;color:#f9fafb;";
 
       const body = document.createElement("div");
+      body.id = "omnit-sub-body";
       body.style.cssText = "padding:12px;font-size:15px;line-height:1.5;";
 
       const src = document.createElement("div");
@@ -54,6 +64,14 @@ async function injectSubtitleOverlay(tabId, nativeLang) {
       out.id = "omnit-sub-out";
       out.textContent = "譯文：等待語音片段...";
 
+      collapseBtn.addEventListener("click", () => {
+        collapsed = !collapsed;
+        body.style.display = collapsed ? "none" : "block";
+        collapseBtn.textContent = collapsed ? "展開" : "收納";
+      });
+
+      header.appendChild(titleSpan);
+      header.appendChild(collapseBtn);
       body.appendChild(src);
       body.appendChild(out);
       box.appendChild(header);
@@ -62,6 +80,7 @@ async function injectSubtitleOverlay(tabId, nativeLang) {
 
       let dragging = false, ox = 0, oy = 0;
       header.addEventListener("mousedown", (e) => {
+        if (e.target === collapseBtn) return;
         dragging = true;
         const r = box.getBoundingClientRect();
         ox = e.clientX - r.left;
