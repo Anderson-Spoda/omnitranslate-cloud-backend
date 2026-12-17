@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "OmniTranslate Tab Dual-Agent Subtitle",
+  "version": "0.2.0",
+  "description": "Standalone browser extension for tab audio capture, preferences, silent video memory, and floating subtitles.",
+  "permissions": [
+    "tabCapture",
+    "offscreen",
+    "storage",
+    "activeTab",
+    "scripting"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "OmniTranslate"
+  },
+  "background": {
+    "service_worker": "background.js"
+  }
+}

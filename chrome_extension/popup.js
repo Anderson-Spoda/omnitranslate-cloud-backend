@@ -1,23 +1,20 @@
 const DEFAULT_BACKEND_URL = "https://omnitranslate-cloud-backend.onrender.com";
 
+const nativeLangSelect = document.getElementById("nativeLang");
 const intervalSelect = document.getElementById("intervalSec");
 const summaryCheckbox = document.getElementById("summaryMode");
-const mutedListDiv = document.getElementById("mutedList");
 const statusDiv = document.getElementById("status");
 
-function renderMutedList(list) {
-  mutedListDiv.textContent = list && list.length ? "已靜默：" + list.join(", ") : "目前無靜默影片";
-}
-
-chrome.storage.local.get(["intervalSec", "summaryMode", "mutedVideos"], (data) => {
+chrome.storage.local.get(["nativeLang", "intervalSec", "summaryMode"], (data) => {
+  if (data.nativeLang) nativeLangSelect.value = data.nativeLang;
   if (data.intervalSec) intervalSelect.value = String(data.intervalSec);
   if (typeof data.summaryMode === "boolean") summaryCheckbox.checked = data.summaryMode;
-  renderMutedList(data.mutedVideos || []);
 });
 
 function saveSettings() {
   const settings = {
     backendUrl: DEFAULT_BACKEND_URL,
+    nativeLang: nativeLangSelect.value || "繁體中文",
     intervalSec: Number(intervalSelect.value) || 5,
     summaryMode: summaryCheckbox.checked,
   };
@@ -25,16 +22,13 @@ function saveSettings() {
   return settings;
 }
 
-document.getElementById("clearMutedBtn").addEventListener("click", () => {
-  chrome.storage.local.set({ mutedVideos: [] }, () => {
-    renderMutedList([]);
-    statusDiv.textContent = "已清除靜默影片清單。";
-  });
-});
+nativeLangSelect.addEventListener("change", saveSettings);
+intervalSelect.addEventListener("change", saveSettings);
+summaryCheckbox.addEventListener("change", saveSettings);
 
 document.getElementById("startBtn").addEventListener("click", () => {
   const settings = saveSettings();
-  statusDiv.textContent = "正在啟動分頁音訊與字幕...";
+  statusDiv.textContent = `正在啟動（母語：${settings.nativeLang}）...`;
   chrome.runtime.sendMessage({ type: "START_CAPTURE", settings }, (resp) => {
     if (chrome.runtime.lastError) {
       statusDiv.textContent = "啟動失敗：" + chrome.runtime.lastError.message;
